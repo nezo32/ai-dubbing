@@ -1,0 +1,129 @@
+﻿# ru-dub v2 — Chinese video -> Russian dub.
+#
+# The one rule this pipeline is built around: the synthesised voice is never
+# cut, sped up or stretched. Every line plays in full at the speed it was
+# generated. Only the PICTURE and the BACKGROUND move to stay in sync.
+#
+# Every value that affects the result lives here. Nothing is a code default.
+
+python:
+  pipeline: F:/programs/miniconda3/envs/linly_dubbing/python.exe
+  tts:      F:/programs/miniconda3/envs/f5tts/python.exe                              # f5_worker.py
+  omni:     .venv_omni/Scripts/python.exe                                            # omni_worker.py
+
+separate:
+  model: htdemucs
+  chunk_sec: 600          # demucs piece length; 600 s fits a 12 GB card
+  chunk_pad_sec: 8        # context each piece sees beyond its edges
+  crossfade_sec: 1.0      # linear join between pieces
+
+asr:
+  model: large-v3
+  language: zh
+  compute_type: float16
+  beam_size: 5
+  # No initial_prompt on purpose: large-v3 hallucinates it over the opening
+  # of a Chinese file. Punctuation is restored by ct-punc instead.
+  # How speech is cut into lines (one line = one TTS take).
+  # Short lines are the whole point: F5 drops the end of long ones.
+  line_max_sec: 4.0       # split at a comma once a line is longer than this
+  line_hard_sec: 6.0      # split anywhere past this
+  line_min_sec: 1.2       # a shorter line is glued to the previous one if the gap allows (F5 stops dead on fragments)
+  line_min_chars: 3       # a line with this many hanzi or fewer is glued to a neighbour whatever the gap (one-word takes hallucinate)
+  split_gap_sec: 0.6      # silence this long always starts a new line
+  glue_gap_sec: 0.35      # a short line may be glued across a gap up to this
+  segment_retime_sec: 12  # a Whisper segment longer than this has garbage word times; respread them by character
+  word_max_sec: 1.5       # a "word" longer than this had its start drift back over silence; snap it to its end
+  # Extra readings of every line from Chinese-specific models, decoded per
+  # line span. Whisper keeps the clock; these get the vocabulary right (校花
+  # not 笑话). Stage 3 reconciles all readings before translating. Empty list
+  # disables.
+  alt_models:
+    - iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch
+    - iic/SenseVoiceSmall
+  alt_pad_sec: 0.25       # audio context each alt model gets beyond the line's edges
+  # Coverage pass: VAD speech regions this long with less than this fraction
+  # covered by words are decoded again on their own (Whisper drops windows).
+  gap_min_sec: 1.0
+  gap_cover_frac: 0.3
+
+translate:
+  model: deepseek-v4-pro
+  base_url: https://api.deepseek.com/v1
+  chunk_lines: 12
+  context_lines: 4
+  retries: 5
+  reconcile_thinking: true   # let the model reason while rebuilding the Chinese (homophones, idioms); off for translation
+  reasoning_effort: low      # DeepSeek spends max_tokens on reasoning first; "high" starves the answer
+  # Generic brief; names and jargon of each film are extracted automatically
+  # into runs/<name>/glossary.json (editable) and fed to reconcile + translate.
+  genre_brief: "Пересказ китайской манхвы / веб-новеллы: школьная или городская драма, перерождение, месть, романтика, часто игровая Система с очками и атрибутами. Рассказчик ведёт повествование от первого лица и озвучивает реплики всех персонажей."
+
+tts:
+  # f5   — F5-TTS Russian fine-tune (f5_worker.py). Drops words on long/odd
+  #        lines and leaks the reference on short ones; the gate below catches it.
+  # omni — k2-fsa/OmniVoice (omni_worker.py). v1 measured 0 leaks in 88 takes
+  #        and a usable speed knob; Russian stress unverified by ear.
+  engine: omni
+  omni_speed: 1.12        # (omni) <1 slows the read; v1 saw WER drop down to ~0.75
+  omni_num_step: 32
+  omni_text_suffix: " —."       # (omni) pause + full stop after the line: the last syllable gets articulated
+  omni_duration_extra_sec: 0.12 # (omni) second pass at measured length + this, so the ending is not squeezed (2x synth time; 0 = off)
+  repo: Misha24-10/F5-TTS_RUSSIAN
+  ckpt: F5TTS_v1_Base_v4_winter/model_212000.safetensors
+  vocab_repo: Misha24-10/F5-TTS_RUSSIAN
+  vocab_file: F5TTS_v1_Base/vocab.txt
+  ref_wav: input/f5_ref_v2.wav
+  ref_text: input/f5_ref_v2.txt
+  nfe: 32
+  cfg_strength: 2.0
+  sway: -1.0
+  speed: 1.0              # F5 speed; <1 slows the narrator. Stay at 1.0 — F5 degrades when slowed.
+  seed: 42
+  trim_db: -42            # silence floor for trimming lead/tail of a take
+  tail_pad_sec: 0.06      # silence appended after the last sound, so nothing fades on a consonant
+  # Read-back gate: every take is transcribed and compared with its text.
+  verify:
+    model: large-v3
+    max_cer: 0.25         # character error rate above this = retake
+    tail_words: 2         # the last N words must all be heard
+    max_tail_db: -28      # sound in the last 30 ms louder than this (rel. peak) = chopped phoneme, retake
+    reseeds: 2            # seed changes before the text is split instead
+    max_rounds: 8         # after reseeds: split; unsplittable -> stronger cfg/nfe; then 2-word split
+    # A unit still failing after max_rounds: "fail" stops the run; "keep" ships
+    # the last take and lists it in takes_unverified.json for a human ear (the
+    # judge is whisper, which misreads "99,5%" and English words itself).
+    on_exhaust: keep
+    join_silence_sec: 0.12  # between sub-takes of a split line
+
+retime:
+  # Silence between two lines in the dub. The source narrator never pauses
+  # (median source gap 0.0 s), so the pause is set by the boundary type.
+  pause_sentence_sec: 0.30  # after a line that ends a sentence
+  pause_clause_sec: 0.15    # after a line cut at a comma / segment edge
+  pause_max_sec: 0.50       # longest silence; a longer source gap is compressed to this
+  max_speed: 4.0          # fastest the picture may run (in pauses or under a short line)
+  # Slowest the picture may run under a line before its footage is widened
+  # into the neighbouring pauses (same shot, real motion, no other line moves).
+  # 0 = never widen: strictly slow the line's own frames however far.
+  max_slow: 2.5
+  head_max_sec: 3.0       # intro before the first line, after compression
+  tail_max_sec: 3.0       # outro after the last line
+  stretch_band: [0.70, 1.40]  # (mix.bed: original only) bed ratio out/src inside which it is time-stretched; outside it is cropped
+  encoder: h264_nvenc
+  cq: 19
+
+mix:
+  # What plays under the voice.
+  #   music    — tracks from input/music/* looped with crossfades; clean, no SFX,
+  #              never warped (the picture retime is free)
+  #   original — the source's own music+SFX stem, warped with the picture
+  #              (phase-vocoder artefacts under heavy retime)
+  bed: music
+  music_dir: input/music
+  music_crossfade_sec: 3.0
+  music_under_voice_db: 12.0  # (music) how far below the voice the track sits
+  bed_offset_db: 0.0          # (original) on top of the balance measured from the source (+ = louder)
+  duck_db: -2.0               # extra bed attenuation while the voice speaks (0 = none)
+  target_lufs: -16.0
+  true_peak_db: -1.5

@@ -1,0 +1,11 @@
+numpy==1.26.4
+PyYAML
+soundfile
+librosa
+rapidfuzz
+num2words
+demucs
+faster-whisper==1.2.1
+funasr==1.4.2
+modelscope
+transformers==4.57.1
